@@ -958,6 +958,20 @@ MAX_FILINGS_PER_TICKER = int(os.environ.get("SEC_MAX_FILINGS", "60"))
 _last_request = [0.0]
 _ua_warned = [False]
 
+#: Count of actual network requests to the SEC. Incremented only inside
+#: _sec_get, which is the only function here that opens a connection, so a
+#: cache hit cannot inflate it. Read it with request_count() and reset it
+#: with reset_request_count() to measure a batch.
+_requests_made = [0]
+
+
+def request_count() -> int:
+    return _requests_made[0]
+
+
+def reset_request_count() -> None:
+    _requests_made[0] = 0
+
 
 class SecUnavailable(Exception):
     """Raised inside the fetch helpers and caught at the module boundary.
@@ -1001,6 +1015,7 @@ def _sec_get(url: str, timeout: int = 30) -> bytes:
     gap = SEC_MIN_GAP_SECONDS - (time.time() - _last_request[0])
     if gap > 0:
         time.sleep(gap)
+    _requests_made[0] += 1
 
     req = urllib.request.Request(url, headers={
         "User-Agent": ua,
@@ -1214,6 +1229,7 @@ def fetch_records(ticker: str, lookback_days: int = 180,
     """
     out = {"records": [], "state": STATE_COMPUTED, "message": None,
            "requests": 0, "plan_flag_elements": [], "errors": []}
+    started_at = request_count()
 
     cov = coverage_state(ticker)
     if cov:
@@ -1230,7 +1246,6 @@ def fetch_records(ticker: str, lookback_days: int = 180,
 
     try:
         table = ticker_cik_map(force_refresh=force_refresh)
-        out["requests"] += 1
         if not table:
             # The SEC refused or could not be reached. This is NOT evidence
             # about the ticker, so it must not read as "not covered".
@@ -1252,7 +1267,6 @@ def fetch_records(ticker: str, lookback_days: int = 180,
         cik = str(int(raw_cik)) if str(raw_cik).isdigit() else raw_cik
 
         index = form4_index(ticker, cik=cik, force_refresh=force_refresh)
-        out["requests"] += 1
         if index is None:
             out["state"] = STATE_UNAVAILABLE
             out["message"] = "Could not read the SEC filing list"
@@ -1275,7 +1289,6 @@ def fetch_records(ticker: str, lookback_days: int = 180,
         for f in wanted:
             xml = form4_document(cik, f["accession"], f["document"],
                                  force_refresh=force_refresh)
-            out["requests"] += 1
             if not xml:
                 out["errors"].append({"accession": f["accession"],
                                       "error": "document not retrieved"})
@@ -1312,6 +1325,8 @@ def fetch_records(ticker: str, lookback_days: int = 180,
         out["state"] = STATE_UNAVAILABLE
         out["message"] = f"SEC path failed: {type(e).__name__}: {e}"
         return out
+    finally:
+        out["requests"] = request_count() - started_at
 
 
 def activity_for_ticker(ticker: str,
