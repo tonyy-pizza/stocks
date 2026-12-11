@@ -1220,7 +1220,8 @@ def save_records(ticker: str, records: list) -> None:
 
 def fetch_records(ticker: str, lookback_days: int = 180,
                   force_refresh: bool = False,
-                  max_filings: Optional[int] = None) -> dict:
+                  max_filings: Optional[int] = None,
+                  save_documents: Optional[list] = None) -> dict:
     """Fetch, parse and cache this ticker's Form 4 records.
 
     Returns {"records": [...], "state": ..., "message": ..., "requests": n,
@@ -1296,6 +1297,12 @@ def fetch_records(ticker: str, lookback_days: int = 180,
             docs.append({"xml": xml, "accession": f["accession"],
                          "filed_at": f["filed_at"],
                          "ticker": str(ticker).upper()})
+            if save_documents is not None:
+                save_documents.append({"accession": f["accession"],
+                                       "document": f["document"],
+                                       "form": f["form"],
+                                       "filed_at": f["filed_at"],
+                                       "xml": xml})
 
         if not docs:
             out["state"] = STATE_UNAVAILABLE
@@ -1561,7 +1568,9 @@ def main(argv=None) -> int:
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__.strip().splitlines()[0])
         print("\nusage: python insider_filings.py TICKER [--days N] "
-              "[--as-of YYYY-MM-DD] [--cached] [--json]")
+              "[--as-of YYYY-MM-DD] [--cached] [--json]\n"
+              "                                       "
+              "[--save-fixtures DIR]")
         return 0
 
     ticker = argv[0].upper()
@@ -1585,11 +1594,20 @@ def main(argv=None) -> int:
         print("\n(or pass --cached to read records already on disk)")
         return 2
 
+    save_dir = None
+    if "--save-fixtures" in argv:
+        try:
+            save_dir = Path(argv[argv.index("--save-fixtures") + 1])
+        except IndexError:
+            print("--save-fixtures needs a directory"); return 2
+
+    raw_docs: list = [] if save_dir else None
     if cached:
         recs = load_records(ticker)
         fetched = {"requests": 0, "plan_flag_elements": [], "errors": []}
     else:
-        fetched = fetch_records(ticker, lookback_days=days)
+        fetched = fetch_records(ticker, lookback_days=days,
+                                save_documents=raw_docs)
         recs = fetched["records"]
 
     summary = insider_activity(
@@ -1615,9 +1633,31 @@ def main(argv=None) -> int:
     for line in describe(summary):
         print(line)
 
-    if fetched.get("plan_flag_elements"):
-        print(f"\n  10b5-1 element(s) seen in these filings: "
-              f"{', '.join(fetched['plan_flag_elements'])}")
+    # Always reported, present or absent: this is the one element name the
+    # parser must not assume, so "none found" is itself the finding.
+    if not cached:
+        els = fetched.get("plan_flag_elements") or []
+        n = len({r.get("filing_accession") for r in recs})
+        if els:
+            print(f"\n  10b5-1 element(s) found in {n} filing(s): "
+                  f"{', '.join(els)}")
+        else:
+            print(f"\n  10b5-1 element: NONE found in {n} filing(s). Either "
+                  f"they all predate\n  2023-04-01, or the element is named "
+                  f"something the pattern /10b5/ misses.")
+        planned = sum(1 for r in recs if r.get("plan_flag") == PLAN_PLANNED)
+        unknown = sum(1 for r in recs if r.get("plan_flag") == PLAN_UNKNOWN)
+        print(f"  plan flags: {planned} planned, {unknown} plan_unknown, "
+              f"{len(recs) - planned - unknown} not_planned")
+
+    if save_dir and raw_docs:
+        save_dir.mkdir(parents=True, exist_ok=True)
+        for d in raw_docs:
+            name = (f"real_{ticker}_{d['form'].replace('/', 'A')}_"
+                    f"{d['accession']}.xml")
+            (save_dir / name).write_text(d["xml"], "utf-8")
+        print(f"  saved {len(raw_docs)} raw filing(s) to {save_dir}")
+
     if fetched.get("requests"):
         print(f"  SEC requests this run: {fetched['requests']}")
     if fetched.get("errors"):
